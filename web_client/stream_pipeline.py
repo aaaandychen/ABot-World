@@ -11,8 +11,9 @@ web_client/stream_pipeline.py — 块级后处理流水线。
 语义不变性约束（修改本文件时勿破坏）：
 1. VAE 解码严格按 block 序号在单线程内串行
    （StreamingTAEHV 的 MemBlock / Wan2.2 cached_decode 都带有时序状态）。
-2. CPU 后处理的数值操作与 ``pipeline.decode_block_and_write`` 完全一致
-   （同 dtype float32、同运算顺序、同 clamp/permute/uint8 流程）。
+2. 归一化/量化（*0.5+0.5 → clamp → *255 → clamp → uint8）与
+   ``pipeline.decode_block_and_write`` 完全一致（同 dtype float32、同运算
+   顺序、同 clamp 范围），仅执行位置从 CPU 挪到 GPU，D2H 只拷 uint8 成品。
 3. 帧严格按 block 序号 FIFO 推入 frame_queue（各级队列均为 FIFO）。
 4. DiT 侧（worker 线程）的 generate_next_block 调用顺序与 RNG 顺序不变；
    本模块只消费其产出的 latent，不回写任何 DiT 状态。
@@ -136,6 +137,17 @@ class BlockPostPipeline:
                     vid = self.pipeline.vae.decode_to_pixel(
                         lat_block, use_cache=True, return_in_cpu=False,
                     )
+                    # 归一化 + 量化在 GPU 上完成：与 decode_block_and_write 完全
+                    # 相同的 float32 逐元素运算序列（同 dtype、同顺序、同 clamp
+                    # 范围），仅执行位置从 CPU 挪到 GPU，输出逐字节一致；
+                    # D2H 只拷 uint8 成品，拷贝量降为 1/4（129MB → 32MB/块）。
+                    vid = (vid * 0.5 + 0.5).clamp(0, 1)
+                    frames_gpu = (
+                        (vid[0].permute(0, 2, 3, 1) * 255.0)
+                        .clamp(0, 255)
+                        .to(torch.uint8)
+                        .contiguous()  # 使拷出的内存布局即 numpy 所需的 [F,H,W,C]
+                    )
                     decode_done = torch.cuda.Event()
                     decode_done.record(self.vae_stream)
                 decode_done.synchronize()
@@ -144,14 +156,15 @@ class BlockPostPipeline:
                 # 异步 D2H：pinned buffer + copy stream，不阻塞本线程
                 if self._pinned_pool is None:
                     self._pinned_pool = _PinnedPool(
-                        tuple(vid.shape), vid.dtype, size=self._pinned_buffers,
+                        tuple(frames_gpu.shape), frames_gpu.dtype,
+                        size=self._pinned_buffers,
                     )
                 pinned = self._pinned_pool.acquire()
-                vid.record_stream(self.copy_stream)  # 防分配器在拷贝完成前复用 vid 显存
+                frames_gpu.record_stream(self.copy_stream)  # 防分配器在拷贝完成前复用显存
                 copy_done = torch.cuda.Event()
                 with torch.cuda.stream(self.copy_stream):
                     self.copy_stream.wait_event(decode_done)
-                    pinned.copy_(vid, non_blocking=True)
+                    pinned.copy_(frames_gpu, non_blocking=True)
                     copy_done.record(self.copy_stream)
 
                 self.q_copy_cpu.put((idx, pinned, copy_done, meta))
@@ -159,7 +172,7 @@ class BlockPostPipeline:
             self.error = f"{type(e).__name__}: {e}"
             self.q_copy_cpu.put(_SENTINEL)
 
-    # ── CPU 阶段（数值操作与 decode_block_and_write 完全一致）──────────────
+    # ── CPU 阶段（转换已在 GPU 完成，此处仅取数）───────────────────────────
 
     def _cpu_loop(self) -> None:
         prev_ready: Optional[float] = None
@@ -172,18 +185,12 @@ class BlockPostPipeline:
                 idx, pinned, copy_done, meta = item
 
                 copy_done.synchronize()
-                # 与 pipeline.decode_block_and_write 相同的归一化/量化流程：
-                # float32 逐元素运算，顺序与 clamp 范围保持一致
-                vid = (pinned * 0.5 + 0.5).clamp(0, 1)
-                frames = (
-                    (vid[0].permute(0, 2, 3, 1) * 255.0)
-                    .clamp(0, 255)
-                    .to(torch.uint8)
-                    .numpy()
-                )
-                frame_list = [f for f in frames]
-                # numpy 结果引用的是中间新建的 uint8 张量，不引用 pinned，可安全回收
+                # pinned 里是 GPU 侧已完成归一化+量化的 uint8 帧 [F,H,W,C]。
+                # .copy() 将数据搬出 pinned buffer（numpy() 与 pinned 共享内存，
+                # 不 copy 则无法回收 pinned 供后续 block 复用）
+                frames = pinned.numpy().copy()
                 self._pinned_pool.release(pinned)
+                frame_list = [f for f in frames]
 
                 block_end = time.monotonic()
                 state.frame_count += len(frame_list)
