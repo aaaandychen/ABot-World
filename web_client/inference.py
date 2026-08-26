@@ -23,7 +23,7 @@ from web_client.config import (
     MAX_BLOCKS, FRAMES_PER_BLOCK, FIRST_BLOCK_FRAMES,
 )
 from web_client.state import state
-from web_client.pipeline_loader import get_pipeline, decode_block_to_frames, _init_lock
+from web_client.pipeline_loader import get_pipeline, _init_lock
 from web_client.ui_helpers import format_current_prompt_md, format_status_md, format_progress_bar_html
 
 _SENTINEL = None  # worker 结束信号
@@ -33,16 +33,30 @@ MIN_SLEEP = 0.005  # 5ms: 小于该值的 sleep 不执行，以减少调度抖�
 # ── Worker ───────────────────────────────────────────────────────────────────
 
 def _inference_worker(pipeline, noise, device, frame_queue, num_fpb):
-    """Runs in a background thread: generates blocks and pushes
-    (frames, block_elapsed) tuples into frame_queue.
-    每个 block 通过 set_act(..., height, width, num_frames, device) 更新动作条件后生成。
+    """Runs in a background thread: 纯 DiT 生产者。
+
+    每个 block 通过 set_act(..., height, width, num_frames, device) 更新动作条件后，
+    调用 generate_next_block 生成 latent，随即提交给 BlockPostPipeline
+    （VAE ∥ D2H ∥ CPU 后台流水线），本线程立刻开始下一个 block 的 DiT 生成。
+    帧最终由流水线的 CPU 阶段按 block 顺序以 (frames, block_elapsed, prompt, block_end)
+    形式推入 frame_queue，结束/异常时的 _SENTINEL 也由流水线传播。
+
+    语义不变性：generate_next_block / torch.randn_like 的调用顺序与原来完全一致，
+    动作采样时机（每个 block 生成前）不变。
     """
     from web_client.config import MAX_BLOCKS
     from web_client.keyboard import _sample_key_snapshot  # 避免循环导入
+    from web_client.stream_pipeline import BlockPostPipeline
     current_prompt = state.shared_prompt
+
+    post = BlockPostPipeline(pipeline, device, frame_queue)
+    post.start()
+    block_idx = 0
 
     try:
         while state.is_running and state.block_count < MAX_BLOCKS:
+            if post.error is not None:
+                raise RuntimeError(post.error)
             sp = state.shared_prompt
 
             key_snapshot = _sample_key_snapshot()
@@ -63,13 +77,18 @@ def _inference_worker(pipeline, noise, device, frame_queue, num_fpb):
                 lat_block = pipeline.generate_next_block(noise)
                 noise = torch.randn_like(noise)
 
-            frames = decode_block_to_frames(pipeline, lat_block)
-            block_end = time.monotonic()
-            block_elapsed = block_end - block_start
+            gen_elapsed = time.monotonic() - block_start
+            # 跨流交接：lat_block 在默认（DiT）流上产出，VAE 流消费前需
+            # record_stream 防止分配器提前复用；gen_event 供 VAE 流等待。
+            lat_block.record_stream(post.vae_stream)
+            gen_event = torch.cuda.Event()
+            gen_event.record()
+            if not post.submit((block_idx, lat_block, gen_event,
+                                {"prompt": current_prompt, "gen_elapsed": gen_elapsed})):
+                raise RuntimeError(post.error or "post pipeline submit failed")
 
+            block_idx += 1
             state.block_count += 1
-            state.frame_count += len(frames)
-            frame_queue.put((frames, block_elapsed, current_prompt, block_end))
 
     except Exception as e:
         state.worker_error = str(e)
@@ -80,7 +99,8 @@ def _inference_worker(pipeline, noise, device, frame_queue, num_fpb):
             state.completion_status = "completed"
         else:
             state.completion_status = "stopped"
-        frame_queue.put(_SENTINEL)
+        # 传播 sentinel 并等待 VAE/CPU 线程排空；frame_queue 的 _SENTINEL 由流水线放入
+        post.finish()
 
 
 # ── Stream control ───────────────────────────────────────────────────────────
